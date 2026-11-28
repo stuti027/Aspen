@@ -11,6 +11,11 @@ env/
 # Environment variables
 .env
 
+# Local databases and backups
+*.db
+*.db.bak
+*.db.*.bak
+
 # IDE
 .idea/
 .vscode/
