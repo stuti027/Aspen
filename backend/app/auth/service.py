@@ -1,8 +1,11 @@
+import hashlib
+import hmac
+import secrets
 from datetime import datetime, timedelta, timezone
 
 from jose import jwt
 from passlib.context import CryptContext
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.auth.schemas import UserCreate
@@ -17,6 +20,14 @@ pwd_context = CryptContext(
 
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
+
+
+class OAuthAccountConflictError(Exception):
+    pass
+
+
+class InvalidPasswordResetTokenError(Exception):
+    pass
 
 
 def hash_password(password: str) -> str:
@@ -57,6 +68,7 @@ def create_user(
 
     user = User(
         email=user_data.email,
+        username=user_data.username,
         password_hash=password_hash,
     )
 
@@ -64,6 +76,49 @@ def create_user(
     db.commit()
     db.refresh(user)
 
+    return user
+
+
+def get_or_link_oauth_user(
+    db: Session,
+    *,
+    email: str,
+    github_id: int | None = None,
+    google_id: str | None = None,
+) -> User:
+    if (github_id is None) == (google_id is None):
+        raise ValueError("Provide exactly one OAuth provider ID.")
+
+    email = email.strip().lower()
+    provider_column = User.github_id if github_id is not None else User.google_id
+    provider_id = github_id if github_id is not None else google_id
+    user_by_provider = db.scalar(
+        select(User).where(provider_column == provider_id)
+    )
+    user_by_email = db.scalar(
+        select(User).where(func.lower(User.email) == email)
+    )
+
+    if user_by_provider is not None:
+        if user_by_email is not None and user_by_email.id != user_by_provider.id:
+            raise OAuthAccountConflictError
+        user = user_by_provider
+        user.email = email
+        return user
+
+    if user_by_email is not None:
+        if github_id is not None:
+            if user_by_email.github_id is not None:
+                raise OAuthAccountConflictError
+            user_by_email.github_id = github_id
+        else:
+            if user_by_email.google_id is not None:
+                raise OAuthAccountConflictError
+            user_by_email.google_id = google_id
+        return user_by_email
+
+    user = User(email=email, password_hash=None, github_id=github_id, google_id=google_id)
+    db.add(user)
     return user
 
 
@@ -75,10 +130,50 @@ def authenticate_user(
     statement = select(User).where(User.email == email)
     user = db.scalar(statement)
 
-    if user is None:
+    if user is None or user.password_hash is None:
         return None
 
     if not verify_password(password, user.password_hash):
         return None
 
     return user
+
+
+def create_password_reset_token(db: Session, user: User) -> str:
+    token = secrets.token_urlsafe(32)
+    user.password_reset_token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    user.password_reset_expires_at = datetime.utcnow() + timedelta(minutes=30)
+    db.commit()
+    return token
+
+
+def reset_user_password(db: Session, token: str, password: str) -> None:
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    user = db.scalar(
+        select(User).where(User.password_reset_token_hash == token_hash)
+    )
+    if (
+        user is None
+        or user.password_reset_expires_at is None
+        or user.password_reset_expires_at <= datetime.utcnow()
+        or not hmac.compare_digest(user.password_reset_token_hash or "", token_hash)
+    ):
+        raise InvalidPasswordResetTokenError
+
+    result = db.execute(
+        update(User)
+        .where(
+            User.id == user.id,
+            User.password_reset_token_hash == token_hash,
+            User.password_reset_expires_at > datetime.utcnow(),
+        )
+        .values(
+            password_hash=hash_password(password),
+            password_reset_token_hash=None,
+            password_reset_expires_at=None,
+        )
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        raise InvalidPasswordResetTokenError
+    db.commit()
