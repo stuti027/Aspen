@@ -15,8 +15,8 @@ It combines browser automation, AI-powered test generation, multi-agent executio
 | Phase 4 | UI/UX Agent | Complete |
 | Phase 5 | Time Simulation Agent | Complete |
 | Phase 6 | Orchestration Agent | Complete |
-| Phase 7 | Report Agent | Upcoming |
-| Phase 8 | Frontend | Upcoming |
+| Phase 7 | Report Agent | Complete |
+| Phase 8 | Frontend | Complete |
 
 ## Tech Stack
 
@@ -194,6 +194,25 @@ $env:GEMINI_API_KEY="YOUR_API_KEY"
 
 The API key should never be committed to the repository or included in distributable project files.
 
+To enable GitHub sign-in, create a GitHub OAuth App and set `GITHUB_CLIENT_ID` and
+`GITHUB_CLIENT_SECRET` in `backend/.env`. Set the OAuth App callback URL to
+`http://127.0.0.1:8000/api/auth/github/callback`; `FRONTEND_BASE_URL` defaults
+to `http://localhost:5173`. Configure the matching production URLs and use HTTPS
+when deploying. Keep the client secret out of source control.
+
+For production, set `FRONTEND_BASE_URL` to the deployed frontend origin and
+`VITE_API_BASE_URL` in `frontend/.env` to the deployed API origin. The local
+frontend API URL defaults to `http://127.0.0.1:8000`.
+
+To enable Google sign-in, create an OAuth 2.0 Web application client and set
+`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `backend/.env`. Add
+`http://127.0.0.1:8000/api/auth/google/callback` as an authorized redirect URI.
+
+Password recovery requires an SMTP server. Set `SMTP_HOST`, `SMTP_PORT`,
+`SMTP_FROM_EMAIL`, and, if required by the provider, `SMTP_USERNAME` and
+`SMTP_PASSWORD` in `backend/.env`. The server uses STARTTLS on the configured
+port. Reset links expire after 30 minutes and can only be used once.
+
 ### 6. Apply database migrations
 
 ```powershell
@@ -211,4 +230,16 @@ uvicorn app.main:app --reload
 **Swagger:** `http://127.0.0.1:8000/docs`
 
 
-**Current Status: Phases 1–6 complete. Report Agent and frontend development are upcoming.**
+### 8. Start the frontend
+
+In a separate PowerShell terminal from the repository root:
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173`. The frontend calls the API at
+`http://127.0.0.1:8000`; test runs and saved targets are stored in the
+browser's local storage.
