@@ -40,7 +40,7 @@ import {
   useParams,
   useSearchParams,
 } from "react-router-dom";
-import { aspenApi, API_BASE_URL } from "./api/aspen";
+import { ApiError, aspenApi, API_BASE_URL } from "./api/aspen";
 import type {
   ActionResult,
   OrchestrationResponse,
@@ -82,6 +82,11 @@ function getTargets() {
 function getUserStorageKey(key: string) {
   const email = localStorage.getItem("aspen.userEmail")?.trim().toLowerCase();
   return email ? `${key}.${encodeURIComponent(email)}` : key;
+}
+
+function clearSession() {
+  localStorage.removeItem("access_token");
+  localStorage.removeItem("aspen.userEmail");
 }
 
 function storeRun(kind: RunKind, url: string, response: SavedTestRun["response"]) {
@@ -148,8 +153,7 @@ function Header({ minimal = false, landing = false }: { minimal?: boolean; landi
                 type="button"
                 className="quiet-button"
                 onClick={() => {
-                  localStorage.removeItem("access_token");
-                  localStorage.removeItem("aspen.userEmail");
+                  clearSession();
                   navigate("/");
                 }}
               >
@@ -435,6 +439,7 @@ function HomePage() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [profileError, setProfileError] = useState("");
   const [profileLoading, setProfileLoading] = useState(true);
+  const navigate = useNavigate();
 
   useEffect(() => {
     let active = true;
@@ -446,16 +451,23 @@ function HomePage() {
         setProfileLoading(false);
       })
       .catch((reason: unknown) => {
-        if (active) {
-          setProfileError(reason instanceof Error ? reason.message : "Could not load account details.");
+        if (!active) return;
+        if (reason instanceof ApiError && reason.status === 401) {
+          clearSession();
+          setUser(null);
+          setProfileError("");
           setProfileLoading(false);
+          navigate("/login", { replace: true });
+          return;
         }
+        setProfileError(reason instanceof Error ? reason.message : "Could not load account details.");
+        setProfileLoading(false);
       });
 
     return () => {
       active = false;
     };
-  }, []);
+  }, [navigate]);
 
   const runs = user ? getRuns() : [];
   const summary = getSummary(runs);

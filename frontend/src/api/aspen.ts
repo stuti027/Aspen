@@ -13,13 +13,26 @@ export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL ||
   (import.meta.env.DEV ? "http://127.0.0.1:8000" : window.location.origin);
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 async function requestJson<TResponse>(
   path: string,
   init: RequestInit,
 ): Promise<TResponse> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, init);
+    const headers = new Headers(init.headers);
+    const token = localStorage.getItem("access_token");
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+    response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers });
   } catch {
     throw new Error("Cannot reach Aspen API. Check that the backend is running at http://127.0.0.1:8000.");
   }
@@ -33,7 +46,7 @@ async function requestJson<TResponse>(
     } catch {
       // Keep the HTTP status message when the server does not return JSON.
     }
-    throw new Error(message);
+    throw new ApiError(message, response.status);
   }
 
   return (await response.json()) as TResponse;
@@ -56,11 +69,10 @@ export const aspenApi = {
   login: (payload: AuthRequest) =>
     postJson<AuthToken>("/api/auth/login", payload),
   currentUser: async () => {
-    const token = localStorage.getItem("access_token");
-    if (!token) throw new Error("Sign in to load your account details.");
-    return requestJson<UserProfile>("/api/auth/me", {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    if (!localStorage.getItem("access_token")) {
+      throw new ApiError("Authentication is required.", 401);
+    }
+    return requestJson<UserProfile>("/api/auth/me", {});
   },
   requestPasswordReset: (payload: { email: string }) =>
     postJson<{ message: string }>("/api/auth/forgot-password", payload),
