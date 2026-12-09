@@ -21,7 +21,7 @@ It combines browser automation, AI-powered test generation, multi-agent executio
 ## Tech Stack
 
 - **Backend:** Python, FastAPI
-- **Database:** PostgreSQL
+- **Database:** SQLite for local development; PostgreSQL is available through Docker Compose
 - **ORM:** SQLAlchemy
 - **Migrations:** Alembic
 - **Validation:** Pydantic
@@ -109,7 +109,7 @@ Generates structured testing reports by consolidating results from the executed 
 - Produces structured report data for storage and retrieval.
 
 **Report persistence:**
-- Stores generated reports in PostgreSQL.
+- Stores generated reports in the configured SQL database (SQLite for the local setup below; PostgreSQL can be used as an alternative).
 - Supports retrieving a list of previously generated reports.
 - Supports retrieving an individual report using its report ID.
 
@@ -191,87 +191,134 @@ The execution verified:
 - Generation of a structured report.
 - Storage and retrieval of the generated report from PostgreSQL.
 
-## Setup and Execution
+## Local Setup and Execution
+
+Aspen runs as two local services:
+
+- **Backend:** FastAPI and SQLite at `http://127.0.0.1:8000`.
+- **Frontend:** React and Vite at `http://localhost:5173`.
+
+The instructions below use Windows PowerShell. Install Python 3.10 or newer,
+Node.js with npm, and Git before starting.
 
 ### 1. Clone the repository
 
-```bash
+```powershell
 git clone <repository-url>
 cd Aspen
 ```
 
-### 2. Start the database
+### 2. Create and configure `backend/.env`
 
-```bash
-docker compose up -d db
+Copy the example file from the repository root only if you do not already have
+a local `.env` file:
+
+```powershell
+if (-not (Test-Path backend\.env)) {
+    Copy-Item backend\.env.example backend\.env
+}
 ```
 
-### 3. Set up the Python environment
+Edit `backend/.env` with a text editor. For the local SQLite setup, set:
+
+```dotenv
+APP_ENV=development
+DATABASE_URL=sqlite:///./aspen.db
+FRONTEND_URL=http://localhost:5173
+FRONTEND_BASE_URL=http://localhost:5173
+```
+
+The database URL is relative to the backend working directory. Running the
+backend commands below from `backend/` creates/uses `backend/aspen.db`; SQLite
+does not require a separate database server. Keep `.env` and all credentials
+private. The development `SECRET_KEY` default is not suitable for deployment.
+
+#### GitHub OAuth (optional)
+
+Create a GitHub OAuth App in GitHub Developer Settings and register these exact
+values:
+
+| GitHub OAuth App field | Local value |
+|---|---|
+| Homepage URL | `http://localhost:5173` |
+| Authorization callback URL | `http://127.0.0.1:8000/api/auth/github/callback` |
+
+Put the app's credentials in `backend/.env`:
+
+```dotenv
+GITHUB_CLIENT_ID=your_github_client_id
+GITHUB_CLIENT_SECRET=your_github_client_secret
+GITHUB_REDIRECT_URI=http://127.0.0.1:8000/api/auth/github/callback
+FRONTEND_URL=http://localhost:5173
+FRONTEND_BASE_URL=http://localhost:5173
+```
+
+`FRONTEND_URL` is used for login and password-reset redirects;
+`FRONTEND_BASE_URL` configures the allowed frontend origin. Keep both aligned.
+For deployment, register the deployed callback URL and use the matching HTTPS
+frontend origins.
+
+#### Password reset email (optional)
+
+Configure these settings to send reset links through an SMTP provider:
+
+```dotenv
+SMTP_HOST=your_smtp_host
+SMTP_PORT=587
+SMTP_USERNAME=your_smtp_username
+SMTP_PASSWORD=your_smtp_password
+SMTP_FROM=Aspen <no-reply@example.com>
+SMTP_USE_TLS=true
+```
+
+`SMTP_FROM_EMAIL` is also supported as a fallback sender address when
+`SMTP_FROM` is empty. If `SMTP_HOST` is left empty, Aspen logs the password-reset
+link in the backend terminal instead of sending email. Treat that link as a
+secret: it contains a reset token. Tokens expire after
+`PASSWORD_RESET_EXPIRE_MINUTES` (30 minutes by default) and can only be used
+once.
+
+#### Gemini and other optional integrations
+
+Set `GEMINI_API_KEY` in `backend/.env` to enable Gemini-powered test planning and
+analysis. `GEMINI_MODEL` defaults to `gemini-3.5-flash-lite`. Google sign-in is
+optional; configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and
+`GOOGLE_REDIRECT_URI` if you enable it. The redirect URI defaults to
+`http://127.0.0.1:8000/api/auth/google/callback`. The current application
+settings use `GEMINI_API_KEY`; `GOOGLE_API_KEY` in the example file is not a
+substitute for it.
+
+### 3. Install backend dependencies and migrate the database
+
+In PowerShell from the repository root:
 
 ```powershell
 cd backend
 python -m venv .venv
-.venv\Scripts\Activate.ps1
-```
-
-### 4. Install dependencies
-
-```powershell
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
 pip install -r requirements.txt
-```
-
-### 5. Configure environment variables
-
-Create a `.env` file using `.env.example` and configure the required application settings.
-
-Set the Gemini API key as a process environment variable in PowerShell:
-
-```powershell
-$env:GEMINI_API_KEY="YOUR_API_KEY"
-```
-
-The API key should never be committed to the repository or included in distributable project files.
-
-To enable GitHub sign-in, create a GitHub OAuth App and set `GITHUB_CLIENT_ID` and
-`GITHUB_CLIENT_SECRET` in `backend/.env`. Set the OAuth App callback URL to
-`http://127.0.0.1:8000/api/auth/github/callback`; `FRONTEND_BASE_URL` defaults
-to `http://localhost:5173`. Configure the matching production URLs and use HTTPS
-when deploying. Keep the client secret out of source control.
-
-For production, set `FRONTEND_BASE_URL` to the deployed frontend origin and
-`VITE_API_BASE_URL` in `frontend/.env` to the deployed API origin. The local
-frontend API URL defaults to `http://127.0.0.1:8000`.
-
-To enable Google sign-in, create an OAuth 2.0 Web application client and set
-`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `backend/.env`. Add
-`http://127.0.0.1:8000/api/auth/google/callback` as an authorized redirect URI.
-
-Password recovery requires an SMTP server. Set `SMTP_HOST`, `SMTP_PORT`,
-`SMTP_FROM_EMAIL`, and, if required by the provider, `SMTP_USERNAME` and
-`SMTP_PASSWORD` in `backend/.env`. The server uses STARTTLS on the configured
-port. Reset links expire after 30 minutes and can only be used once.
-
-### 6. Apply database migrations
-
-```powershell
 alembic upgrade head
 ```
 
-### 7. Start the backend
+If PowerShell prevents virtual-environment activation, follow your machine's
+Python execution-policy guidance or run the environment's Python directly.
+Alembic applies the schema migrations to the configured database.
+
+### 4. Start the backend
+
+Keep the virtual environment active and run this from `backend/`:
 
 ```powershell
-uvicorn app.main:app --reload
+uvicorn app.main:app --reload --port 8000
 ```
 
-**Backend:** `http://127.0.0.1:8000`
+The API is at `http://127.0.0.1:8000`; interactive API documentation is at
+`http://127.0.0.1:8000/docs`.
 
-**Swagger:** `http://127.0.0.1:8000/docs`
+### 5. Install and start the frontend
 
----
-
-### 8. Start the frontend
-
-In a separate PowerShell terminal from the repository root:
+Open a second PowerShell terminal at the repository root:
 
 ```powershell
 cd frontend
@@ -279,6 +326,26 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173`. The frontend calls the API at
-`http://127.0.0.1:8000`; test runs and saved targets are stored in the
-browser's local storage.
+Open `http://localhost:5173`. In development, the frontend defaults to the API
+at `http://127.0.0.1:8000`. To override it, create `frontend/.env` and set
+`VITE_API_BASE_URL=http://127.0.0.1:8000`. The production bundle can be checked
+with `npm run build`.
+
+### 6. Quick verification
+
+1. With both services running, open `http://127.0.0.1:8000/docs` and confirm
+   the API documentation loads.
+2. Open `http://localhost:5173`, create an account with email and password,
+   then sign in with those credentials.
+3. Use **Forgot password**. With SMTP configured, check the recipient inbox.
+   Without SMTP, find the reset link in the backend terminal and open it before
+   it expires; then set a new password and sign in again.
+4. If GitHub OAuth is configured, use the GitHub sign-in option and confirm
+   GitHub returns to the local Aspen frontend.
+5. From the frontend, submit a test run against a website you are authorized
+   to test. Gemini-powered planning and analysis require `GEMINI_API_KEY`.
+   Test runs and saved targets are stored in the browser's local storage.
+
+To use PostgreSQL instead of SQLite, start the optional Compose database with
+`docker compose up -d db` and set `DATABASE_URL` to a matching PostgreSQL
+connection string in `backend/.env`.
