@@ -1,18 +1,19 @@
+import base64
 import hmac
 import logging
 import secrets
+import time
 from typing import Literal
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, status
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.auth.email import EmailDeliveryError, send_password_reset_email
 from app.auth.schemas import (
     PasswordResetComplete,
     PasswordResetRequest,
@@ -45,6 +46,7 @@ from app.auth.service import (
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.user import User
+from app.services.email_service import EmailDeliveryError, send_password_reset_email
 
 
 router = APIRouter(
@@ -52,10 +54,45 @@ router = APIRouter(
     tags=["Authentication"],
 )
 
-GITHUB_STATE_COOKIE = "github_oauth_state"
 GOOGLE_STATE_COOKIE = "google_oauth_state"
+GITHUB_STATE_MAX_AGE_SECONDS = 600
 logger = logging.getLogger(__name__)
 bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def _github_state_signature(payload: str) -> str:
+    digest = hmac.new(
+        settings.secret_key.encode("utf-8"),
+        payload.encode("utf-8"),
+        digestmod="sha256",
+    ).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def _create_github_state() -> str:
+    payload = f"{int(time.time())}.{secrets.token_urlsafe(32)}"
+    return f"{payload}.{_github_state_signature(payload)}"
+
+
+def _is_valid_github_state(state: str | None) -> bool:
+    if not state:
+        return False
+    try:
+        timestamp, nonce, signature = state.split(".", 2)
+        issued_at = int(timestamp)
+    except (ValueError, TypeError):
+        return False
+
+    now = int(time.time())
+    if (
+        not nonce
+        or issued_at > now + 60
+        or now - issued_at > GITHUB_STATE_MAX_AGE_SECONDS
+    ):
+        return False
+
+    payload = f"{timestamp}.{nonce}"
+    return hmac.compare_digest(signature, _github_state_signature(payload))
 
 
 def get_current_user(
@@ -96,11 +133,20 @@ def _oauth_redirect(
     token: str | None = None,
     email: str | None = None,
 ) -> RedirectResponse:
-    frontend_url = f"{settings.frontend_base_url.rstrip('/')}/login"
+    frontend_url = settings.frontend_url.rstrip("/")
     if error is not None:
-        redirect_url = f"{frontend_url}?{urlencode({f'{provider}_error': error})}"
+        error_key = "oauth_error" if provider == "github" else f"{provider}_error"
+        redirect_url = (
+            f"{frontend_url}/login?"
+            f"{urlencode({error_key: error})}"
+        )
+    elif provider == "github":
+        redirect_url = f"{frontend_url}/home?{urlencode({'token': token})}"
     else:
-        redirect_url = f"{frontend_url}#{urlencode({'access_token': token, 'email': email})}"
+        redirect_url = (
+            f"{frontend_url}/login#"
+            f"{urlencode({'access_token': token, 'email': email})}"
+        )
 
     response = RedirectResponse(redirect_url, status_code=status.HTTP_303_SEE_OTHER)
     response.delete_cookie(
@@ -110,12 +156,32 @@ def _oauth_redirect(
     return response
 
 
+@router.get("/github/login")
 @router.get("/github")
-def github_login():
+def github_login(request: Request):
     if not settings.github_client_id or not settings.github_client_secret:
         return _oauth_redirect("github", error="not_configured")
 
-    state = secrets.token_urlsafe(32)
+    callback_uri = urlsplit(settings.github_redirect_uri)
+    if callback_uri.scheme and callback_uri.netloc and (
+        request.url.scheme.casefold() != callback_uri.scheme.casefold()
+        or request.url.netloc.casefold() != callback_uri.netloc.casefold()
+    ):
+        canonical_login_url = urlunsplit(
+            (
+                callback_uri.scheme,
+                callback_uri.netloc,
+                f"{callback_uri.path.rsplit('/', 1)[0]}/login",
+                "",
+                "",
+            )
+        )
+        return RedirectResponse(
+            canonical_login_url,
+            status_code=status.HTTP_302_FOUND,
+        )
+
+    state = _create_github_state()
     authorization_url = "https://github.com/login/oauth/authorize?" + urlencode(
         {
             "client_id": settings.github_client_id,
@@ -126,15 +192,6 @@ def github_login():
         }
     )
     response = RedirectResponse(authorization_url, status_code=status.HTTP_302_FOUND)
-    response.set_cookie(
-        GITHUB_STATE_COOKIE,
-        state,
-        max_age=600,
-        httponly=True,
-        secure=settings.app_env.lower() == "production",
-        samesite="lax",
-        path="/api/auth/github/callback",
-    )
     return response
 
 
@@ -143,40 +200,40 @@ def github_callback(
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
-    github_oauth_state: str | None = Cookie(default=None, alias=GITHUB_STATE_COOKIE),
     db: Session = Depends(get_db),
 ):
     if error:
         return _oauth_redirect("github", error="cancelled")
-    if (
-        not state
-        or not github_oauth_state
-        or not hmac.compare_digest(state, github_oauth_state)
-    ):
-        return _oauth_redirect("github", error="state")
+    if not _is_valid_github_state(state):
+        logger.warning("GitHub OAuth callback rejected an invalid or expired state.")
+        return _oauth_redirect("github", error="invalid_state")
     if not code:
-        return _oauth_redirect("github", error="failed")
+        logger.warning("GitHub OAuth callback did not include an authorization code.")
+        return _oauth_redirect("github", error="token_exchange_failed")
 
     try:
         access_token = exchange_github_code(code)
         identity = get_github_identity(access_token)
-    except GitHubOAuthError:
-        return _oauth_redirect("github", error="failed")
+    except GitHubOAuthError as error:
+        logger.exception("GitHub OAuth callback failed.")
+        return _oauth_redirect("github", error=error.oauth_error)
 
     try:
         user = get_or_link_oauth_user(
             db,
             email=identity.email,
             github_id=identity.github_id,
+            username=identity.username,
         )
         db.commit()
         db.refresh(user)
     except OAuthAccountConflictError:
         db.rollback()
         return _oauth_redirect("github", error="account_conflict")
-    except IntegrityError:
+    except SQLAlchemyError:
         db.rollback()
-        return _oauth_redirect("github", error="account_conflict")
+        logger.exception("GitHub OAuth callback could not save the user.")
+        return _oauth_redirect("github", error="db_error")
 
     token = create_access_token({"sub": str(user.id)})
     return _oauth_redirect("github", token=token, email=user.email)
@@ -300,17 +357,11 @@ def get_profile(current_user: User = Depends(get_current_user)):
     return current_user
 
 
-@router.post("/forgot-password", status_code=status.HTTP_202_ACCEPTED)
+@router.post("/forgot-password")
 def forgot_password(
     request: PasswordResetRequest,
     db: Session = Depends(get_db),
 ):
-    if not settings.smtp_host or not settings.smtp_from_email:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Password reset email is not configured. Contact the administrator.",
-        )
-
     user = db.scalar(
         select(User).where(func.lower(User.email) == request.email.lower())
     )
@@ -319,9 +370,6 @@ def forgot_password(
         try:
             send_password_reset_email(user.email, token)
         except EmailDeliveryError:
-            user.password_reset_token_hash = None
-            user.password_reset_expires_at = None
-            db.commit()
             logger.exception("Could not deliver a password reset email.")
 
     return {

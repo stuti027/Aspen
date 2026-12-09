@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from dotenv import load_dotenv
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -24,11 +24,15 @@ class Settings(BaseSettings):
     google_client_id: str | None = None
     google_client_secret: str | None = None
     google_redirect_uri: str = "http://127.0.0.1:8000/api/auth/google/callback"
+    frontend_url: str = "http://localhost:5173"
     frontend_base_url: str = "http://localhost:5173"
+    password_reset_expire_minutes: int = Field(default=30, gt=0)
     smtp_host: str | None = None
     smtp_port: int = 587
     smtp_username: str | None = None
     smtp_password: str | None = None
+    smtp_from: str | None = None
+    smtp_use_tls: bool = True
     smtp_from_email: str | None = None
 
     @field_validator("secret_key", mode="before")

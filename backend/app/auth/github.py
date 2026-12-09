@@ -9,13 +9,21 @@ from app.core.config import settings
 
 
 class GitHubOAuthError(Exception):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        oauth_error: str = "github_api_failed",
+    ):
+        super().__init__(message)
+        self.oauth_error = oauth_error
 
 
 @dataclass(frozen=True)
 class GitHubIdentity:
     github_id: int
     email: str
+    username: str | None
 
 
 def _read_json(request: Request) -> object:
@@ -44,13 +52,27 @@ def exchange_code(code: str) -> str:
         },
         method="POST",
     )
-    payload = _read_json(request)
+    try:
+        payload = _read_json(request)
+    except GitHubOAuthError as error:
+        raise GitHubOAuthError(
+            "GitHub token exchange request failed.",
+            oauth_error="token_exchange_failed",
+        ) from error
+    if isinstance(payload, dict) and payload.get("error"):
+        raise GitHubOAuthError(
+            "GitHub rejected the OAuth code exchange.",
+            oauth_error="token_exchange_failed",
+        )
     if (
         not isinstance(payload, dict)
         or not isinstance(payload.get("access_token"), str)
         or not payload["access_token"]
     ):
-        raise GitHubOAuthError("GitHub did not return an access token.")
+        raise GitHubOAuthError(
+            "GitHub did not return an access token.",
+            oauth_error="token_exchange_failed",
+        )
     return payload["access_token"]
 
 
@@ -69,30 +91,47 @@ def get_github_identity(access_token: str) -> GitHubIdentity:
     ):
         raise GitHubOAuthError("GitHub returned an invalid user profile.")
 
-    email_payload = _read_json(
-        Request("https://api.github.com/user/emails", headers=headers)
+    profile_email = profile.get("email")
+    email = (
+        profile_email.strip()
+        if isinstance(profile_email, str) and profile_email.strip()
+        else None
     )
-    if not isinstance(email_payload, list):
-        raise GitHubOAuthError("GitHub did not return email information.")
+    username = profile.get("login")
 
-    verified_emails = [
-        item
-        for item in email_payload
-        if isinstance(item, dict)
-        and item.get("verified") is True
-        and isinstance(item.get("email"), str)
-    ]
-    primary_email = next(
-        (item["email"] for item in verified_emails if item.get("primary") is True),
-        None,
-    )
-    email = primary_email or (
-        verified_emails[0]["email"] if verified_emails else None
-    )
     if email is None:
-        raise GitHubOAuthError("GitHub did not provide a verified email address.")
+        email_payload = _read_json(
+            Request("https://api.github.com/user/emails", headers=headers)
+        )
+        if not isinstance(email_payload, list):
+            raise GitHubOAuthError("GitHub did not return email information.")
+
+        email = next(
+            (
+                item["email"].strip()
+                for item in email_payload
+                if isinstance(item, dict)
+                and item.get("verified") is True
+                and item.get("primary") is True
+                and isinstance(item.get("email"), str)
+                and item["email"].strip()
+            ),
+            None,
+        )
+        if email is None and isinstance(username, str) and username.strip():
+            email = f'{profile["id"]}+{username.strip()}@users.noreply.github.com'
+        if email is None:
+            raise GitHubOAuthError(
+                "GitHub did not provide a primary verified email or username.",
+                oauth_error="no_email",
+            )
 
     return GitHubIdentity(
         github_id=profile["id"],
         email=email.strip().lower(),
+        username=(
+            username.strip()
+            if isinstance(username, str) and username.strip()
+            else None
+        ),
     )

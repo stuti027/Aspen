@@ -256,15 +256,21 @@ function AuthPage({ mode }: { mode: "login" | "signup" | "forgot" }) {
     }
 
     const searchParams = new URLSearchParams(location.search);
+    const oauthError = searchParams.get("oauth_error");
     const googleError = searchParams.get("google_error");
     const githubError = searchParams.get("github_error");
-    const socialError = googleError ?? githubError;
+    const socialError = oauthError ?? googleError ?? githubError;
     if (socialError) {
       const messages: Record<string, string> = {
         not_configured: "This provider is not configured. Add its OAuth credentials to the backend environment.",
         cancelled: "Sign-in was cancelled.",
         state: "Sign-in expired or could not be verified. Please try again.",
+        invalid_state: "Sign-in expired or could not be verified. Please try again.",
         account_conflict: "This provider account is associated with a different user. Contact support.",
+        token_exchange_failed: "GitHub could not complete sign-in. Please try again.",
+        no_email: "GitHub did not provide an email address for this account.",
+        github_api_failed: "Could not retrieve your GitHub account details. Please try again.",
+        db_error: "Your account could not be saved. Please try again.",
         failed: "Sign-in failed. Please try again.",
       };
       setError(messages[socialError] ?? messages.failed);
@@ -273,7 +279,9 @@ function AuthPage({ mode }: { mode: "login" | "signup" | "forgot" }) {
   }, [location.hash, location.search, navigate]);
 
   function startGitHubLogin() {
-    window.location.assign(`${API_BASE_URL}/api/auth/github`);
+    setError("");
+    setNotice("");
+    window.location.assign(`${API_BASE_URL}/api/auth/github/login`);
   }
 
   async function submit(event: React.FormEvent) {

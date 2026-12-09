@@ -15,17 +15,11 @@ app = FastAPI(
     version="0.1.0",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=list({
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        settings.frontend_base_url.rstrip("/"),
-    }),
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+cors_allowed_origins = list({
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    settings.frontend_base_url.rstrip("/"),
+})
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -63,3 +57,12 @@ def read_root():
 @app.get("/health")
 async def health_check():
     return {"status": "ok"}
+
+
+app = CORSMiddleware(
+    app=app,
+    allow_origins=cors_allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
