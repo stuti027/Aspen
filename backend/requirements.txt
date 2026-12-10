@@ -12,3 +12,4 @@ websockets
 langchain
 langchain-google-genai
 email-validator
+python-dotenv
