@@ -11,6 +11,16 @@ env/
 # Environment variables
 .env
 
+# Local databases and backups
+*.db
+*.db.bak
+*.db.*.bak
+*.sqlite3
+*.db-journal
+
+# Generated local screenshots
+backend/static/**/*.png
+
 # IDE
 .idea/
 .vscode/

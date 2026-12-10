@@ -1,4 +1,5 @@
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.routes import auth, projects, tests
 from app.core.logging import setup_logging
@@ -6,12 +7,19 @@ from app.core.errors import global_exception_handler
 from pathlib import Path
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+from app.core.config import settings
 
 setup_logging()
 app = FastAPI(
     title="Aspen API",
     version="0.1.0",
 )
+
+cors_allowed_origins = list({
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    settings.frontend_base_url.rstrip("/"),
+})
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -49,3 +57,12 @@ def read_root():
 @app.get("/health")
 async def health_check():
     return {"status": "ok"}
+
+
+app = CORSMiddleware(
+    app=app,
+    allow_origins=cors_allowed_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
