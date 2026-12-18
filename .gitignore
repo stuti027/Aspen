@@ -39,3 +39,6 @@ build/
 
 # Logs
 *.log
+.neon
+node_modules/
+.env.local

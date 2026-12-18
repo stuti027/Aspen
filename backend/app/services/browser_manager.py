@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import subprocess
@@ -10,6 +9,7 @@ import os
 import shutil
 import base64
 import time
+import tempfile
 
 
 class BrowserManager:
@@ -25,6 +25,7 @@ class BrowserManager:
         self._dom_content_loaded = False
         self._lifecycle_events_enabled = False
         self._current_frame_url = ""
+        self.profile_dir = tempfile.mkdtemp(prefix="aspen_chrome_")
 
     def _get_next_id(self) -> int:
         self._message_id += 1
@@ -33,14 +34,16 @@ class BrowserManager:
     async def start(self):
         chrome_path = (
             os.getenv("CHROME_PATH")
+            or shutil.which("chromium")
+            or shutil.which("chromium-browser")
+            or shutil.which("google-chrome")
             or shutil.which("chrome")
-            or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
         )
 
-        if not os.path.isfile(chrome_path):
+        if not chrome_path or not os.path.isfile(chrome_path):
             raise FileNotFoundError(
-                f"Chrome executable not found: {chrome_path}. "
-                "Set the CHROME_PATH environment variable to its location."
+                f"Chrome/Chromium executable not found: {chrome_path}. "
+                "Set CHROME_PATH to the browser executable."
             )
 
         args = [
@@ -48,17 +51,24 @@ class BrowserManager:
             f"--remote-debugging-port={self.debugging_port}",
             "--no-first-run",
             "--no-default-browser-check",
-            "--user-data-dir=C:\\temp\\chrome_dev_session",
-            "about:blank"
+            f"--user-data-dir={self.profile_dir}",
+            "--disable-dev-shm-usage",
+            "about:blank",
         ]
 
         if self.headless:
             args.append("--headless=new")
 
+        if os.name != "nt":
+            args.extend([
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+            ])
+
         self.browser_process = subprocess.Popen(
             args,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
+            stderr=subprocess.DEVNULL,
         )
 
         await asyncio.sleep(3)
@@ -66,6 +76,7 @@ class BrowserManager:
         ws_url = self._get_websocket_target_url()
 
         if not ws_url:
+            await self.stop()
             raise RuntimeError(
                 "Could not retrieve Chrome DevTools Protocol WebSocket URL."
             )
@@ -205,6 +216,8 @@ class BrowserManager:
             self.browser_process.terminate()
             self.browser_process.wait()
             self.browser_process = None
+
+        shutil.rmtree(self.profile_dir, ignore_errors=True)
 
     async def navigate(self, url: str):
         await self.send_command("Page.enable")
