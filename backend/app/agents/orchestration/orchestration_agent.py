@@ -1,5 +1,7 @@
 import os
 import json
+import uuid
+from pathlib import Path
 from typing import Any
 
 from app.services.browser_manager import BrowserManager
@@ -37,7 +39,8 @@ class OrchestrationAgent:
         selected_agents: list[str],
         functionality_steps: list[dict[str, Any]] | None = None,
         time_jump_ms: int = 0,
-        functionality_objective: str | None = None
+        functionality_objective: str | None = None,
+        functionality_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
 
         if not url:
@@ -80,6 +83,10 @@ class OrchestrationAgent:
 
             if agent == "functionality":
                 task["input"]["steps"] = functionality_steps or []
+                if functionality_config is not None:
+                    task["input"]["functionality_config"] = dict(
+                        functionality_config
+                    )
 
                 if functionality_objective:
                     task["input"]["objective"] = functionality_objective
@@ -107,88 +114,149 @@ class OrchestrationAgent:
         if agent == "functionality":
 
             steps = list(task_input.get("steps", []))
-
-            if not steps and task_input.get("objective"):
-                generated_plan = await self.functionality_agent.generate_test_steps(
-                    url=url,
-                    objective=task_input["objective"]
-                )
-
-                steps = generated_plan["steps"]
-
-            if not steps or steps[0].get("action") != "navigate":
-                steps.insert(
-                    0,
-                    {"action": "navigate", "params": {"url": url}}
-                )
-
-            has_time_steps = any(
-                step.get("action") == "advance_time"
-                for step in steps
+            functionality_config = task_input.get("functionality_config")
+            workflow_mode = (
+                functionality_config.get("workflow_mode")
+                if isinstance(functionality_config, dict) else None
             )
 
-            if has_time_steps:
-                await self.time_simulator.install_fake_clock()
+            if workflow_mode == "custom":
+                custom_steps = functionality_config.get("custom_steps", [])
+                if not custom_steps:
+                    raise ValueError(
+                        "Custom Workflow requires at least one workflow step."
+                    )
+                result = await self.functionality_agent.run_custom_workflow(
+                    url,
+                    custom_steps,
+                )
 
-            result = []
+            elif workflow_mode == "automated":
+                functional_options = {
+                    key: value
+                    for key, value in functionality_config.items()
+                    if key not in {"workflow_mode", "custom_steps"}
+                }
+                result = await self.functionality_agent.run_functional_test(
+                    url,
+                    **functional_options,
+                    evidence_dir=(
+                        Path(__file__).resolve().parents[3]
+                        / "static"
+                        / "functionality"
+                        / uuid.uuid4().hex
+                    ),
+                )
 
-            for step_index, step in enumerate(steps, start=1):
-                action = step.get("action")
-                params = step.get("params", {})
-
-                if action == "advance_time":
-                    milliseconds = params.get("milliseconds", 0)
-
-                    if milliseconds <= 0:
-                        raise ValueError(
-                            "Time advancement must be greater than zero."
-                        )
-
-                    timer_result = await self.time_simulator.fast_forward(milliseconds)
-
-                    current_time = (
-                        await self.time_simulator.get_current_simulated_time()
+            else:
+                if not steps and task_input.get("objective"):
+                    generated_plan = await self.functionality_agent.generate_test_steps(
+                        url=url,
+                        objective=task_input["objective"]
                     )
 
-                    result.append({
-                        "status": "success",
-                        "action": "advance_time",
-                        "milliseconds": milliseconds,
-                        "simulated_timestamp": current_time,
-                        "timer_errors": (
-                            timer_result.get("timer_errors", [])
-                            if isinstance(timer_result, dict) else []
-                        ),
-                    })
+                    steps = generated_plan["steps"]
 
-                else:
-                    step_result = await self.functionality_agent.run_workflow(
-                        [step]
+                if not steps or steps[0].get("action") != "navigate":
+                    steps.insert(
+                        0,
+                        {"action": "navigate", "params": {"url": url}}
                     )
 
-                    for item in step_result:
-                        item["step_index"] = step_index
+                has_time_steps = any(
+                    step.get("action") == "advance_time"
+                    for step in steps
+                )
 
-                    result.extend(step_result)
+                if has_time_steps:
+                    await self.time_simulator.install_fake_clock()
 
-                    if any(
-                        item.get("status") == "error"
-                        for item in step_result
-                    ):
-                        failure_analysis = (
-                            await self.functionality_agent.analyze_failures(
-                                url=url,
-                                steps=steps,
-                                results=result
+                result = []
+
+                for step_index, step in enumerate(steps, start=1):
+                    action = step.get("action")
+                    params = step.get("params", {})
+
+                    if action == "advance_time":
+                        milliseconds = params.get("milliseconds", 0)
+
+                        if milliseconds <= 0:
+                            raise ValueError(
+                                "Time advancement must be greater than zero."
                             )
+
+                        timer_result = await self.time_simulator.fast_forward(milliseconds)
+
+                        current_time = (
+                            await self.time_simulator.get_current_simulated_time()
                         )
 
-                        raise RuntimeError(
-                            json.dumps({
-                                "message": "One or more functionality steps failed.",
-                                "failure_analysis": failure_analysis
-                            })
+                        result.append({
+                            "status": "success",
+                            "action": "advance_time",
+                            "milliseconds": milliseconds,
+                            "simulated_timestamp": current_time,
+                            "timer_errors": (
+                                timer_result.get("timer_errors", [])
+                                if isinstance(timer_result, dict) else []
+                            ),
+                        })
+
+                    else:
+                        step_result = await self.functionality_agent.run_workflow(
+                            [step]
                         )
+
+                        for item in step_result:
+                            item["step_index"] = step_index
+
+                        result.extend(step_result)
+
+                        if any(
+                            item.get("status") == "error"
+                            for item in step_result
+                        ):
+                            failure_analysis = (
+                                await self.functionality_agent.analyze_failures(
+                                    url=url,
+                                    steps=steps,
+                                    results=result
+                                )
+                            )
+
+                            raise RuntimeError(
+                                json.dumps({
+                                    "message": "One or more functionality steps failed.",
+                                    "failure_analysis": failure_analysis
+                                })
+                            )
+
+                if functionality_config is not None:
+                    functional_options = {
+                        key: value
+                        for key, value in functionality_config.items()
+                        if key not in {"workflow_mode", "custom_steps"}
+                    }
+                    functional_report = await self.functionality_agent.run_functional_test(
+                        url,
+                        **functional_options,
+                        evidence_dir=(
+                            Path(__file__).resolve().parents[3]
+                            / "static"
+                            / "functionality"
+                            / uuid.uuid4().hex
+                        ),
+                    )
+                    result = {
+                        "status": functional_report["status"],
+                        "workflow_mode": functional_report["workflow_mode"],
+                        "summary": functional_report["summary"],
+                        "steps": functional_report["steps"],
+                        "checks": functional_report["checks"],
+                        "screenshots": functional_report["screenshots"],
+                        "screenshot": functional_report["screenshot"],
+                        "results": result,
+                    }
 
         elif agent == "uiux":
 
@@ -205,6 +273,8 @@ class OrchestrationAgent:
             functionality_results = task.get("context", {}).get(
                 "completed_results", {}
             ).get("functionality", [])
+            if isinstance(functionality_results, dict):
+                functionality_results = functionality_results.get("results", [])
 
             time_advancements = [
                 item for item in functionality_results

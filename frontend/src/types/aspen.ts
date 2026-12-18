@@ -1,4 +1,12 @@
-export type StepAction = "navigate" | "click" | "fill" | "screenshot";
+export type StepAction =
+  | "navigate"
+  | "click"
+  | "fill"
+  | "screenshot"
+  | "assert_text"
+  | "assert_url"
+  | "wait";
+export type WorkflowMode = "automated" | "custom";
 
 export interface TestStep {
   action: StepAction;
@@ -7,9 +15,18 @@ export interface TestStep {
 
 export interface CustomTestRequest {
   url: string;
-  steps: TestStep[];
+  workflow_mode?: WorkflowMode;
+  custom_steps?: TestStep[];
+  steps?: TestStep[];
   enable_time_simulation: boolean;
   time_jump_ms: number;
+  auth_mode?: AuthMode;
+  test_email?: string;
+  test_password?: string;
+  test_username?: string;
+  login_url?: string;
+  signup_url?: string;
+  max_actions?: number;
 }
 
 export interface UIUXTestRequest {
@@ -22,8 +39,47 @@ export interface OrchestrationTestRequest {
   url: string;
   selected_agents: TestAgent[];
   functionality_steps: TestStep[];
+  functionality_config?: FunctionalityTestConfig;
   time_jump_ms: number;
   max_retries: number;
+}
+
+export type AuthMode = "none" | "login" | "register_and_login";
+
+export interface FunctionalityTestConfig {
+  workflow_mode?: WorkflowMode;
+  custom_steps?: TestStep[];
+  auth_mode?: AuthMode;
+  test_email?: string;
+  test_password?: string;
+  test_username?: string;
+  login_url?: string;
+  signup_url?: string;
+  max_actions?: number;
+}
+
+export interface FunctionalityCheck {
+  name: string;
+  action_type: string;
+  target: string;
+  status: "passed" | "failed" | "skipped" | string;
+  duration_ms: number;
+  url_before: string;
+  url_after: string;
+  errors: string[];
+  reason?: string;
+  screenshot?: string | null;
+  screenshots?: string[];
+}
+
+export interface FunctionalitySummary {
+  total_checks: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  console_error_count: number;
+  network_error_count: number;
+  auth_status: string;
 }
 
 export interface AuthRequest {
@@ -102,15 +158,20 @@ export interface UIUXResult {
 
 export interface TestResponse {
   status?: string;
+  agent?: string;
+  workflow_mode?: WorkflowMode;
   url?: string;
+  page_title?: string;
   simulated_timestamp?: string | null;
   results?: ActionResult[];
   screenshot?: string;
-  agent?: string;
+  screenshots?: string[];
+  steps?: FunctionalityCheck[];
+  checks?: FunctionalityCheck[];
+  summary?: FunctionalitySummary | UIUXResult["summary"];
   viewports?: ViewportEvidence[];
   findings?: UXFinding[];
   llm_evaluation?: UIUXResult["llm_evaluation"];
-  summary?: UIUXResult["summary"];
   [key: string]: unknown;
 }
 
@@ -153,8 +214,8 @@ export interface SavedTarget {
   preset: {
     kind: RunKind;
     steps: TestStep[];
+    workflowMode?: WorkflowMode;
     selectedAgents: TestAgent[];
-    enableTimeSimulation: boolean;
     timeJumpMs: number;
     maxRetries: number;
   };

@@ -201,6 +201,23 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .result-step strong, .result-step small { display: block; }
 .result-step strong { font-size: 16px; font-weight: 650; text-transform: capitalize; }
 .result-step small { margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 14px; }
+.status-skipped { color: #58665e; background: #edf0ed; }
+.functionality-options { padding-top: 14px; border-top: 1px solid var(--line); }
+.functionality-options summary { cursor: pointer; margin-bottom: 12px; }
+.functionality-options[open] { display: grid; gap: 12px; }
+.functionality-summary { display: flex; flex-wrap: wrap; gap: 9px; margin-bottom: 12px; }
+.functionality-summary span { padding: 8px 11px; border: 1px solid var(--line); border-radius: 8px; background: #fff; color: var(--text-secondary); font-size: 13px; }
+.functionality-summary strong { color: var(--ink); }
+.functionality-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
+.functionality-table { width: 100%; min-width: 860px; border-collapse: collapse; }
+.functionality-table th, .functionality-table td { padding: 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; font-size: 13px; }
+.functionality-table th { color: var(--muted); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; }
+.functionality-table tr:last-child td { border-bottom: 0; }
+.functionality-table td strong, .functionality-table td small { display: block; }
+.functionality-table td small { max-width: 260px; margin-top: 4px; overflow-wrap: anywhere; color: var(--muted); }
+.functionality-table .check-error { color: #992d33; }
+.check-screenshot { display: block; width: 96px; overflow: hidden; border: 1px solid var(--line); border-radius: 5px; }
+.check-screenshot img { display: block; width: 100%; }
 .time-note { margin: 18px 0 -12px; }
 .viewport-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 13px; }
 .viewport-card { overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
