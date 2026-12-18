@@ -180,16 +180,33 @@ class ReportAgent:
                     if not isinstance(step, dict):
                         continue
                     if step.get("status") in {"error", "failed"}:
-                        action = _text(step.get("action"), "action")
-                        step_index = step.get("step_index", "?")
+                        action = _text(
+                            step.get("action_type") or step.get("action"),
+                            "action",
+                        )
+                        step_index = step.get(
+                            "step_index",
+                            step.get("name", "?"),
+                        )
+                        step_errors = step.get("errors", [])
+                        error_message = (
+                            "; ".join(_text(value) for value in step_errors if _text(value))
+                            if isinstance(step_errors, list) else ""
+                        )
                         add(
                             "functionality",
                             f"Functionality step {step_index} failed: {action}",
                             "functionality",
                             "high",
-                            step.get("message") or step.get("error") or "A functionality action failed.",
+                            step.get("message")
+                            or step.get("error")
+                            or error_message
+                            or step.get("reason")
+                            or "A functionality action failed.",
                             evidence=str(step),
                             recommendation="Inspect the failed action, verify its selector and preconditions, then rerun the test.",
+                            affected_url=step.get("url_after") or url,
+                            screenshot=step.get("screenshot"),
                         )
                     for timer_error in step.get("timer_errors", []) or []:
                         if isinstance(timer_error, dict):

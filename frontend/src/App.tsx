@@ -43,6 +43,10 @@ import {
 import { ApiError, aspenApi, API_BASE_URL } from "./api/aspen";
 import type {
   ActionResult,
+  AuthMode,
+  FunctionalityCheck,
+  FunctionalitySummary,
+  FunctionalityTestConfig,
   OrchestrationResponse,
   RunKind,
   SavedTarget,
@@ -52,6 +56,7 @@ import type {
   TestResponse,
   TestStep,
   UserProfile,
+  WorkflowMode,
   UXFinding,
 } from "./types/aspen";
 
@@ -429,6 +434,16 @@ function getUIUXData(run: SavedTestRun) {
   return entry;
 }
 
+function getFunctionalityData(run: SavedTestRun): TestResponse | undefined {
+  const response = getResponse(run);
+  if (run.kind === "custom" && Array.isArray(response.steps)) return response;
+  const orchestration = response.execution_results;
+  const shared = orchestration?.shared_context?.completed_results?.functionality as TestResponse | undefined;
+  if (shared && Array.isArray(shared.steps)) return shared;
+  const entry = orchestration?.results?.find((item) => item.agent === "functionality")?.result as TestResponse | undefined;
+  return entry && Array.isArray(entry.steps) ? entry : undefined;
+}
+
 function getIssueCount(run: SavedTestRun) {
   const uiux = getUIUXData(run);
   const findings = uiux?.findings;
@@ -530,8 +545,11 @@ function kindLabel(kind: RunKind) {
 
 function makeStep(action: StepAction, url: string): TestStep {
   if (action === "navigate") return { action, params: { url } };
-  if (action === "click") return { action, params: { selector: "" } };
+  if (action === "click") return { action, params: { target: "" } };
   if (action === "fill") return { action, params: { selector: "", value: "" } };
+  if (action === "assert_text") return { action, params: { text: "" } };
+  if (action === "assert_url") return { action, params: { value: "" } };
+  if (action === "wait") return { action, params: { milliseconds: "1000" } };
   return { action, params: { path: "static/test-evidence.png" } };
 }
 
@@ -547,12 +565,22 @@ function TestRunnerPage() {
   const [url, setUrl] = useState(search.get("url") ?? selectedPreset?.url ?? state?.target ?? "");
   const [kind, setKind] = useState<RunKind>(preset?.kind ?? "custom");
   const [steps, setSteps] = useState<TestStep[]>(preset?.steps ?? []);
+  const [workflowMode, setWorkflowMode] = useState<WorkflowMode>(
+    preset?.workflowMode ?? (preset?.steps.length ? "custom" : "automated"),
+  );
   const [selectedAgents, setSelectedAgents] = useState<TestAgent[]>(preset?.selectedAgents ?? ["functionality", "uiux"]);
-  const [enableTimeSimulation, setEnableTimeSimulation] = useState(preset?.enableTimeSimulation ?? false);
   const [timeJumpMs, setTimeJumpMs] = useState(preset?.timeJumpMs ?? 1000);
   const [maxRetries, setMaxRetries] = useState(preset?.maxRetries ?? 1);
+  const [authMode, setAuthMode] = useState<AuthMode>("none");
+  const [testEmail, setTestEmail] = useState("");
+  const [testPassword, setTestPassword] = useState("");
+  const [testUsername, setTestUsername] = useState("");
+  const [loginUrl, setLoginUrl] = useState("");
+  const [signupUrl, setSignupUrl] = useState("");
+  const [maxActions, setMaxActions] = useState(8);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const functionalitySelected = kind === "custom" || (kind === "orchestration" && selectedAgents.includes("functionality"));
 
   function updateStep(index: number, patch: Partial<TestStep>) {
     setSteps((current) => current.map((step, stepIndex) => stepIndex === index ? { ...step, ...patch, params: patch.params ?? step.params } : step));
@@ -571,15 +599,42 @@ function TestRunnerPage() {
     setError("");
     if (!isValidHttpUrl(url)) { setError("Enter a valid website URL beginning with http:// or https://."); return; }
     if (kind === "orchestration" && selectedAgents.length === 0) { setError("Select at least one agent for the orchestration run."); return; }
+    if (functionalitySelected && workflowMode === "custom") {
+      const stepError = validateCustomSteps(steps);
+      if (stepError) { setError(stepError); return; }
+    }
     setBusy(true);
     try {
       let response: SavedTestRun["response"];
+      const functionalityConfig: FunctionalityTestConfig = {
+        workflow_mode: workflowMode,
+        ...(workflowMode === "custom" ? { custom_steps: steps } : {}),
+        auth_mode: authMode,
+        max_actions: Number(maxActions),
+        ...(authMode !== "none" && testEmail.trim() ? { test_email: testEmail.trim() } : {}),
+        ...(authMode !== "none" && testPassword ? { test_password: testPassword } : {}),
+        ...(authMode !== "none" && testUsername.trim() ? { test_username: testUsername.trim() } : {}),
+        ...(authMode !== "none" && loginUrl.trim() ? { login_url: loginUrl.trim() } : {}),
+        ...(authMode === "register_and_login" && signupUrl.trim() ? { signup_url: signupUrl.trim() } : {}),
+      };
       if (kind === "custom") {
-        response = await aspenApi.runCustomTest({ url, steps, enable_time_simulation: enableTimeSimulation, time_jump_ms: enableTimeSimulation ? Number(timeJumpMs) : 0 });
+        response = await aspenApi.runCustomTest({
+          url,
+          enable_time_simulation: false,
+          time_jump_ms: 0,
+          ...functionalityConfig,
+        });
       } else if (kind === "uiux") {
         response = await aspenApi.runUIUXTest({ url });
       } else {
-        response = await aspenApi.runOrchestrationTest({ url, selected_agents: selectedAgents, functionality_steps: steps, time_jump_ms: Number(timeJumpMs), max_retries: Number(maxRetries) });
+        response = await aspenApi.runOrchestrationTest({
+          url,
+          selected_agents: selectedAgents,
+          functionality_steps: [],
+          ...(selectedAgents.includes("functionality") ? { functionality_config: functionalityConfig } : {}),
+          time_jump_ms: Number(timeJumpMs),
+          max_retries: Number(maxRetries),
+        });
       }
       const run = storeRun(kind, url, response);
       navigate(`/reports/${run.id}`);
@@ -598,7 +653,7 @@ function TestRunnerPage() {
       id: `${Date.now()}`,
       name: name.trim(),
       url,
-      preset: { kind, steps, selectedAgents, enableTimeSimulation, timeJumpMs: Number(timeJumpMs), maxRetries: Number(maxRetries) },
+      preset: { kind, steps: workflowMode === "custom" ? steps : [], workflowMode, selectedAgents, timeJumpMs: Number(timeJumpMs), maxRetries: Number(maxRetries) },
     };
     saveStorage(getUserStorageKey(TARGETS_KEY), [target, ...getTargets()]);
     setError("");
@@ -618,14 +673,44 @@ function TestRunnerPage() {
             <TestTypeCard active={kind === "uiux"} icon={<ScanEye size={18} />} title="UI / UX" detail="Review responsive quality" onClick={() => setKind("uiux")} />
             <TestTypeCard active={kind === "orchestration"} icon={<LayoutDashboard size={18} />} title="Orchestration" detail="Coordinate multiple agents" onClick={() => setKind("orchestration")} />
           </div></div>
+          {functionalitySelected && <div className="field-section workflow-mode-selector">
+            <label className="field-label" htmlFor="workflow-mode">Functionality workflow</label>
+            <select id="workflow-mode" value={workflowMode} onChange={(event) => setWorkflowMode(event.target.value as WorkflowMode)}>
+              <option value="automated">Automated Workflow</option>
+              <option value="custom">Custom Workflow</option>
+            </select>
+            <small>{workflowMode === "automated"
+              ? "Automatically check page rendering, safely explore interactive controls, and capture console/network errors. No manual steps are needed."
+              : "Define the exact ordered actions and assertions to run on this website."}</small>
+          </div>}
           {(kind === "custom" || kind === "orchestration") && <>
-            <div className="field-section">
-              <div className="section-title compact-title"><div><div className="field-label">Test steps</div><small>Navigation to the target is performed automatically.</small></div><Button type="button" className="button-small button-outline" onClick={() => setSteps((current) => [...current, makeStep("click", url)])}><Plus size={14} /> Add step</Button></div>
-              {!steps.length && <div className="steps-placeholder">Add click, fill, or screenshot actions to build a custom workflow.</div>}
+            {functionalitySelected && workflowMode === "custom" && <div className="field-section">
+              <div className="section-title compact-title"><div><div className="field-label">Custom workflow steps</div><small>Steps run in the order shown, after opening the target URL.</small></div><Button type="button" className="button-small button-outline" onClick={() => setSteps((current) => [...current, makeStep("click", url)])}><Plus size={14} /> Add step</Button></div>
+              {!steps.length && <div className="steps-placeholder">Add at least one navigation, interaction, wait, or assertion step.</div>}
               <div className="steps-list">{steps.map((step, index) => <StepEditor key={`${index}-${step.action}`} index={index} step={step} onChange={(patch) => updateStep(index, patch)} onActionChange={(action) => setStepAction(index, action)} onRemove={() => setSteps((current) => current.filter((_, stepIndex) => stepIndex !== index))} />)}</div>
-            </div>
-            {kind === "custom" && <div className="option-row"><div><strong>Enable time simulation</strong><small>Test behavior against a shifted browser clock.</small></div><label className="toggle"><input type="checkbox" checked={enableTimeSimulation} onChange={(event) => setEnableTimeSimulation(event.target.checked)} /><span /></label></div>}
-            {(kind === "orchestration" || enableTimeSimulation) && <label className="compact-field">Time jump (milliseconds)<input type="number" min="0" step="1" value={timeJumpMs} onChange={(event) => setTimeJumpMs(Number(event.target.value))} /></label>}
+            </div>}
+            {kind === "orchestration" && <label className="compact-field">Time jump (milliseconds)<input type="number" min="0" step="1" value={timeJumpMs} onChange={(event) => setTimeJumpMs(Number(event.target.value))} /></label>}
+            {functionalitySelected && workflowMode === "automated" && <details className="field-section functionality-options">
+              <summary className="field-label">Automated crawl and authentication options</summary>
+              <label className="compact-field">Maximum interactive actions
+                <input type="number" min="1" max="12" value={maxActions} onChange={(event) => setMaxActions(Number(event.target.value))} />
+              </label>
+              <label className="compact-field">Authentication flow
+                <select value={authMode} onChange={(event) => setAuthMode(event.target.value as AuthMode)}>
+                  <option value="none">No authentication</option>
+                  <option value="login">Login with a test account</option>
+                  <option value="register_and_login">Register a test account and verify login</option>
+                </select>
+              </label>
+              {authMode !== "none" && <>
+                <label className="compact-field">Test email<input type="email" autoComplete="off" value={testEmail} onChange={(event) => setTestEmail(event.target.value)} placeholder={authMode === "register_and_login" ? "Generated if blank" : "test@example.com"} /></label>
+                <label className="compact-field">Test password<input type="password" autoComplete="new-password" value={testPassword} onChange={(event) => setTestPassword(event.target.value)} placeholder={authMode === "register_and_login" ? "Generated if blank" : "Required for login"} /></label>
+                {authMode === "register_and_login" && <label className="compact-field">Test username (optional)<input autoComplete="off" value={testUsername} onChange={(event) => setTestUsername(event.target.value)} placeholder="Generated if blank" /></label>}
+                <label className="compact-field">Login URL (optional)<input value={loginUrl} onChange={(event) => setLoginUrl(event.target.value)} placeholder="Discovered from the target page or /login" /></label>
+                {authMode === "register_and_login" && <label className="compact-field">Signup URL (optional)<input value={signupUrl} onChange={(event) => setSignupUrl(event.target.value)} placeholder="Discovered from the target page or /signup" /></label>}
+                <small className="muted">Authentication and automatic interactions stay on the target origin. Only reversible, non-destructive controls are tested.</small>
+              </>}
+            </details>}
           </>}
           {kind === "orchestration" && <>
             <div className="field-section"><div className="field-label">Agents to run</div><div className="agent-options">{([
@@ -648,16 +733,50 @@ function isValidHttpUrl(value: string) {
   try { const url = new URL(value); return url.protocol === "http:" || url.protocol === "https:"; } catch { return false; }
 }
 
+function validateCustomSteps(steps: TestStep[]) {
+  if (!steps.length) return "Add at least one step for Custom Workflow.";
+  for (const [index, step] of steps.entries()) {
+    const number = index + 1;
+    if (step.action === "navigate" && !isValidHttpUrl(step.params.url ?? "")) {
+      return `Step ${number}: enter a valid HTTP or HTTPS URL.`;
+    }
+    if (step.action === "click" && !(step.params.target?.trim() || step.params.selector?.trim() || step.params.text?.trim())) {
+      return `Step ${number}: enter a CSS selector or visible control text.`;
+    }
+    if (step.action === "fill" && !step.params.selector?.trim()) {
+      return `Step ${number}: enter a CSS selector for the input.`;
+    }
+    if (step.action === "assert_text" && !step.params.text?.trim()) {
+      return `Step ${number}: enter the text to assert.`;
+    }
+    if (step.action === "assert_url" && !step.params.value?.trim()) {
+      return `Step ${number}: enter the expected URL text.`;
+    }
+    if (step.action === "wait") {
+      const milliseconds = Number(step.params.milliseconds);
+      if (!Number.isInteger(milliseconds) || milliseconds < 1 || milliseconds > 30000) {
+        return `Step ${number}: wait must be between 1 and 30000 milliseconds.`;
+      }
+    }
+  }
+  return "";
+}
+
 function TestTypeCard({ active, icon, title, detail, onClick }: { active: boolean; icon: React.ReactNode; title: string; detail: string; onClick: () => void }) {
   return <button type="button" className={`test-type-card ${active ? "active" : ""}`} onClick={onClick}><span>{icon}</span><strong>{title}</strong><small>{detail}</small>{active && <Check size={14} className="type-check" />}</button>;
 }
 
 function StepEditor({ index, step, onChange, onActionChange, onRemove }: { index: number; step: TestStep; onChange: (patch: Partial<TestStep>) => void; onActionChange: (action: StepAction) => void; onRemove: () => void }) {
   const selector = step.params.selector ?? "";
-  return <div className="step-editor"><span className="step-number">{String(index + 1).padStart(2, "0")}</span><div className="step-controls"><select aria-label={`Step ${index + 1} action`} value={step.action} onChange={(event) => onActionChange(event.target.value as StepAction)}><option value="navigate">Navigate</option><option value="click">Click</option><option value="fill">Fill</option><option value="screenshot">Screenshot</option></select>
+  const setParam = (key: string, value: string) => onChange({ params: { ...step.params, [key]: value } });
+  return <div className="step-editor"><span className="step-number">{String(index + 1).padStart(2, "0")}</span><div className="step-controls"><select aria-label={`Step ${index + 1} action`} value={step.action} onChange={(event) => onActionChange(event.target.value as StepAction)}><option value="navigate">Navigate</option><option value="click">Click</option><option value="fill">Fill</option><option value="assert_text">Assert text</option><option value="assert_url">Assert URL</option><option value="wait">Wait</option><option value="screenshot">Screenshot</option></select>
     {step.action === "navigate" && <input aria-label="Step URL" type="url" placeholder="https://example.com" value={step.params.url ?? ""} onChange={(event) => onChange({ params: { ...step.params, url: event.target.value } })} />}
-    {(step.action === "click" || step.action === "fill") && <input aria-label="CSS selector" placeholder="CSS selector (e.g. #submit)" value={selector} onChange={(event) => onChange({ params: { ...step.params, selector: event.target.value } })} />}
-    {step.action === "fill" && <input aria-label="Text value" placeholder="Text to enter" value={step.params.value ?? ""} onChange={(event) => onChange({ params: { ...step.params, value: event.target.value } })} />}
+    {step.action === "click" && <input aria-label="CSS selector or visible control text" placeholder="CSS selector or visible control text" value={step.params.target ?? step.params.text ?? selector} onChange={(event) => onChange({ params: { ...step.params, selector: "", text: "", target: event.target.value } })} />}
+    {step.action === "fill" && <input aria-label="CSS selector" placeholder="CSS selector (e.g. #email)" value={selector} onChange={(event) => setParam("selector", event.target.value)} />}
+    {step.action === "fill" && <input aria-label="Text value" placeholder="Text to enter" value={step.params.value ?? ""} onChange={(event) => setParam("value", event.target.value)} />}
+    {step.action === "assert_text" && <input aria-label="Expected text" placeholder="Text expected on the page" value={step.params.text ?? ""} onChange={(event) => setParam("text", event.target.value)} />}
+    {step.action === "assert_url" && <input aria-label="Expected URL text" placeholder="URL or path fragment" value={step.params.value ?? ""} onChange={(event) => setParam("value", event.target.value)} />}
+    {step.action === "wait" && <input aria-label="Wait duration in milliseconds" type="number" min="1" max="30000" step="1" value={step.params.milliseconds ?? "1000"} onChange={(event) => setParam("milliseconds", event.target.value)} />}
     {step.action === "screenshot" && <input aria-label="Screenshot path" placeholder="Screenshot path" value={step.params.path ?? ""} onChange={(event) => onChange({ params: { ...step.params, path: event.target.value } })} />}
     </div><button type="button" className="icon-button remove-step" aria-label={`Remove step ${index + 1}`} onClick={onRemove}><Trash2 size={15} /></button></div>;
 }
@@ -676,6 +795,7 @@ function ReportDetailPage() {
 
   const response = getResponse(run);
   const uiux = getUIUXData(run);
+  const functionality = getFunctionalityData(run);
   const findings = uiux?.findings ?? [];
   const results = run.kind === "custom" ? response.results as ActionResult[] | undefined : response.execution_results?.results as ActionResult[] | undefined;
   const screenshot = (response as TestResponse).screenshot;
@@ -686,7 +806,8 @@ function ReportDetailPage() {
     <PageHeading kicker={kindLabel(run.kind).toUpperCase()} title="Run details" description={run.url}><Link to={run.url} target="_blank" rel="noreferrer" className="button button-outline"><ExternalLink size={15} /> Open target</Link></PageHeading>
     <section className="report-overview"><div className={`report-status-icon ${run.status === "completed" ? "run-success" : "run-failed"}`}>{run.status === "completed" ? <Check size={18} /> : <CircleAlert size={18} />}</div><div><span className={`status-tag ${run.status === "completed" ? "status-complete" : "status-failed"}`}>{run.status.replaceAll("_", " ")}</span><h2>{run.status === "completed" ? "Test run complete" : "Test run needs attention"}</h2><p>{new Date(run.createdAt).toLocaleString()} · {findings.length} UI/UX findings</p></div><div className="report-facts"><span>TEST METHOD<strong>{kindLabel(run.kind)}</strong></span><span>TARGET<strong>{new URL(run.url).hostname}</strong></span></div></section>
     {timestamp && <section className="timestamp-card"><Clock3 size={17} /><div><strong>Simulated browser time</strong><span>{timestamp} <span className="muted">· converted to UTC:</span> {formatUtc(timestamp)}</span></div></section>}
-    {run.kind === "custom" && <section className="report-section"><SectionTitle title="Step results" label="FUNCTIONALITY" /><div className="result-steps">{(results ?? []).map((item, index) => <ResultStep key={`${index}-${item.action}`} item={item} index={index} />)}</div>{!results?.length && <p className="muted">No individual step results were returned.</p>}</section>}
+    {run.kind === "custom" && (functionality ? <FunctionalityReport response={functionality} /> : <section className="report-section"><SectionTitle title="Step results" label="FUNCTIONALITY" /><div className="result-steps">{(results ?? []).map((item, index) => <ResultStep key={`${index}-${item.action}`} item={item} index={index} />)}</div>{!results?.length && <p className="muted">No individual step results were returned.</p>}</section>)}
+    {run.kind === "orchestration" && functionality && <FunctionalityReport response={functionality} />}
     {run.kind === "orchestration" && <section className="report-section"><SectionTitle title="Agent execution" label="ORCHESTRATION" /><div className="result-steps">{(results ?? []).map((item, index) => <OrchestrationStep key={`${index}-${item.agent}`} item={item} index={index} />)}</div></section>}
     {timestamp === null && run.kind === "custom" && <p className="muted time-note">No simulated timestamp was requested for this run.</p>}
     {uiux && <section className="report-section"><SectionTitle title="Responsive evidence" label="VIEWPORTS" /><div className="viewport-grid">{viewportList.map((viewport) => <article className="viewport-card" key={viewport.name}><div className="viewport-card-heading"><strong>{viewportLabel(viewport.name)}</strong><small>{viewport.width} × {viewport.height}</small></div><a href={normalizeScreenshot(viewport.screenshot)} target="_blank" rel="noreferrer" className="screenshot-frame"><img src={normalizeScreenshot(viewport.screenshot)} alt={`${viewport.name} viewport screenshot`} /><span><ExternalLink size={14} /> View full size</span></a><small className="viewport-findings">{viewport.finding_count ?? 0} findings</small></article>)}</div></section>}
@@ -694,6 +815,34 @@ function ReportDetailPage() {
     {uiux && <section className="report-section"><SectionTitle title="Findings" label={`${findings.length} ITEMS`} /><FindingsBySeverity findings={findings} /></section>}
     {uiux?.llm_evaluation?.overall_summary && <section className="report-section summary-report"><SectionTitle title="Review summary" label="EXPLORATION" /><p>{uiux.llm_evaluation.overall_summary}</p>{uiux.llm_evaluation.strengths?.length ? <ul>{uiux.llm_evaluation.strengths.map((strength) => <li key={strength}>{strength}</li>)}</ul> : null}</section>}
   </PageFrame>;
+}
+
+function FunctionalityReport({ response }: { response: TestResponse }) {
+  const summary = response.summary as FunctionalitySummary | undefined;
+  const checks = response.steps ?? response.checks ?? [];
+  return <section className="report-section">
+    <SectionTitle title="Functional verification" label="FUNCTIONALITY" />
+    {response.workflow_mode && <p className="muted">{response.workflow_mode === "automated" ? "Automated Workflow" : "Custom Workflow"}</p>}
+    {summary && <div className="functionality-summary">
+      <span><strong>{summary.passed}</strong> passed</span>
+      <span><strong>{summary.failed}</strong> failed</span>
+      <span><strong>{summary.skipped}</strong> skipped</span>
+      <span><strong>{summary.console_error_count}</strong> console/page errors</span>
+      <span><strong>{summary.network_error_count}</strong> network errors</span>
+      <span>Authentication <strong>{summary.auth_status.replaceAll("_", " ")}</strong></span>
+    </div>}
+    {checks.length ? <div className="functionality-table-wrap"><table className="functionality-table">
+      <thead><tr><th>Check</th><th>Status</th><th>Time</th><th>URLs</th><th>Errors / skip reason</th><th>Evidence</th></tr></thead>
+      <tbody>{checks.map((check: FunctionalityCheck, index) => <tr key={`${index}-${check.name}`} className={`check-${check.status}`}>
+        <td><strong>{check.name}</strong><small>{check.action_type} · {check.target}</small></td>
+        <td><span className={`status-tag ${check.status === "failed" ? "status-failed" : check.status === "skipped" ? "status-skipped" : "status-complete"}`}>{check.status}</span></td>
+        <td>{check.duration_ms} ms</td>
+        <td><small>{check.url_before}</small><small>→ {check.url_after}</small></td>
+        <td>{check.errors.length ? check.errors.map((error, errorIndex) => <small className="check-error" key={`${errorIndex}-${error}`}>{error}</small>) : check.reason ? <small>{check.reason}</small> : <small className="muted">None</small>}</td>
+        <td>{check.screenshot ? <a href={normalizeScreenshot(check.screenshot)} target="_blank" rel="noreferrer" className="check-screenshot"><img src={normalizeScreenshot(check.screenshot)} alt={`Evidence for ${check.name}`} /></a> : <small className="muted">—</small>}</td>
+      </tr>)}</tbody>
+    </table></div> : <p className="muted">No functional checks were returned.</p>}
+  </section>;
 }
 
 function normalizeScreenshot(value?: string) {
@@ -720,11 +869,22 @@ function SectionTitle({ title, label }: { title: string; label: string }) {
 }
 
 function ResultStep({ item, index }: { item: ActionResult; index: number }) {
-  return <div className="result-step"><span className={`run-kind-icon ${item.status === "error" || item.status === "failed" ? "run-failed" : "run-success"}`}>{item.status === "error" || item.status === "failed" ? <CircleAlert size={15} /> : <Check size={15} />}</span><div><strong>{item.action ?? item.agent ?? `Agent ${index + 1}`}</strong><small>{item.message ?? item.error ?? (typeof item.url === "string" ? item.url : item.status ?? "Completed")}</small></div><span className={`status-tag ${item.status === "error" || item.status === "failed" ? "status-failed" : "status-complete"}`}>{item.status ?? "completed"}</span></div>;
+  const failed = item.status === "error" || item.status === "failed";
+  const skipped = item.status === "skipped";
+  const label = typeof item.name === "string" ? item.name : item.action ?? item.agent ?? `Agent ${index + 1}`;
+  return <div className="result-step"><span className={`run-kind-icon ${failed ? "run-failed" : skipped ? "" : "run-success"}`}>{failed || skipped ? <CircleAlert size={15} /> : <Check size={15} />}</span><div><strong>{label}</strong><small>{item.message ?? item.error ?? (typeof item.url === "string" ? item.url : item.status ?? "Completed")}</small></div><span className={`status-tag ${failed ? "status-failed" : skipped ? "status-skipped" : "status-complete"}`}>{item.status ?? "completed"}</span></div>;
 }
 
 function OrchestrationStep({ item, index }: { item: ActionResult; index: number }) {
-  const steps = Array.isArray(item.result) ? item.result.filter(isActionResult) : [];
+  const result = item.result as Record<string, unknown> | null;
+  const steps = Array.isArray(item.result)
+    ? item.result.filter(isActionResult)
+    : result
+      ? [
+          ...(Array.isArray(result.steps) ? result.steps.filter(isActionResult) : []),
+          ...(Array.isArray(result.results) ? result.results.filter(isActionResult) : []),
+        ]
+      : [];
   return <div className="orchestration-result"><ResultStep item={item} index={index} />{steps.length > 0 && <div className="nested-results">{steps.map((step, stepIndex) => <ResultStep key={`${stepIndex}-${step.action}`} item={step} index={stepIndex} />)}</div>}</div>;
 }
 
@@ -759,7 +919,7 @@ function ProjectsPage() {
   function addTarget(event: React.FormEvent) {
     event.preventDefault();
     if (!isValidHttpUrl(url)) { setError("Enter a valid HTTP or HTTPS website URL."); return; }
-    const target: SavedTarget = { id: `${Date.now()}`, name: name.trim() || new URL(url).hostname, url, preset: { kind: "custom", steps: [], selectedAgents: ["functionality", "uiux"], enableTimeSimulation: false, timeJumpMs: 1000, maxRetries: 1 } };
+    const target: SavedTarget = { id: `${Date.now()}`, name: name.trim() || new URL(url).hostname, url, preset: { kind: "custom", steps: [], selectedAgents: ["functionality", "uiux"], timeJumpMs: 1000, maxRetries: 1 } };
     const next = [target, ...targets];
     setTargets(next);
     saveStorage(getUserStorageKey(TARGETS_KEY), next);
@@ -769,7 +929,7 @@ function ProjectsPage() {
     const next = targets.filter((target) => target.id !== id);
     setTargets(next); saveStorage(getUserStorageKey(TARGETS_KEY), next);
   }
-  return <PageFrame><PageHeading kicker="YOUR WEBSITE LIBRARY" title="Saved targets" description="Keep the websites you test close at hand." /><div className="project-layout"><section className="target-list">{targets.length ? targets.map((target) => <article key={target.id} className="target-card"><span className="target-icon"><Globe2 size={18} /></span><div className="target-info"><strong>{target.name}</strong><a href={target.url} target="_blank" rel="noreferrer">{target.url} <ExternalLink size={12} /></a><small>{kindLabel(target.preset.kind)} preset · {target.preset.steps.length} steps</small></div><div className="target-actions"><button type="button" className="icon-button" aria-label={`Delete ${target.name}`} onClick={() => removeTarget(target.id)}><Trash2 size={15} /></button><Button className="button-outline button-small" onClick={() => navigate(`/tests/new?preset=${encodeURIComponent(target.id)}`)}>Launch preset <ArrowRight size={14} /></Button></div></article>) : <div className="empty-state"><span className="empty-icon"><Globe2 size={20} /></span><strong>No saved targets</strong><p>Save a website and a test preset to launch it again in one click.</p></div>}</section><aside className="save-target-card"><div className="aside-symbol"><Plus size={20} /></div><h3>Add a target</h3><p>Save a website to your library. You can build and save a detailed test preset from the test runner.</p><form className="form-stack" onSubmit={addTarget}><label>Target name<input value={name} onChange={(event) => setName(event.target.value)} placeholder="My website" /></label><label>Website URL<input type="url" required value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://example.com" /></label>{error && <div role="alert" className="inline-error"><CircleAlert size={15} />{error}</div>}<Button type="submit" className="button-dark">Save target <ArrowRight size={15} /></Button></form></aside></div></PageFrame>;
+  return <PageFrame><PageHeading kicker="YOUR WEBSITE LIBRARY" title="Saved targets" description="Keep the websites you test close at hand." /><div className="project-layout"><section className="target-list">{targets.length ? targets.map((target) => <article key={target.id} className="target-card"><span className="target-icon"><Globe2 size={18} /></span><div className="target-info"><strong>{target.name}</strong><a href={target.url} target="_blank" rel="noreferrer">{target.url} <ExternalLink size={12} /></a><small>{target.preset.workflowMode === "custom" ? `Custom Workflow · ${target.preset.steps.length} steps` : "Automated Workflow"} preset</small></div><div className="target-actions"><button type="button" className="icon-button" aria-label={`Delete ${target.name}`} onClick={() => removeTarget(target.id)}><Trash2 size={15} /></button><Button className="button-outline button-small" onClick={() => navigate(`/tests/new?preset=${encodeURIComponent(target.id)}`)}>Launch preset <ArrowRight size={14} /></Button></div></article>) : <div className="empty-state"><span className="empty-icon"><Globe2 size={20} /></span><strong>No saved targets</strong><p>Save a website and a test preset to launch it again in one click.</p></div>}</section><aside className="save-target-card"><div className="aside-symbol"><Plus size={20} /></div><h3>Add a target</h3><p>Save a website to your library. You can build and save a detailed test preset from the test runner.</p><form className="form-stack" onSubmit={addTarget}><label>Target name<input value={name} onChange={(event) => setName(event.target.value)} placeholder="My website" /></label><label>Website URL<input type="url" required value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://example.com" /></label>{error && <div role="alert" className="inline-error"><CircleAlert size={15} />{error}</div>}<Button type="submit" className="button-dark">Save target <ArrowRight size={15} /></Button></form></aside></div></PageFrame>;
 }
 
 function NotFound() {

@@ -8,6 +8,7 @@ import websockets
 import os
 import shutil
 import base64
+import time
 import tempfile
 
 
@@ -19,6 +20,11 @@ class BrowserManager:
         self.browser_process: Optional[subprocess.Popen] = None
         self.websocket = None
         self._message_id = 0
+        self._cdp_events: list[Dict[str, Any]] = []
+        self._inflight_requests: Dict[str, str] = {}
+        self._dom_content_loaded = False
+        self._lifecycle_events_enabled = False
+        self._current_frame_url = ""
         self.profile_dir = tempfile.mkdtemp(prefix="aspen_chrome_")
 
     def _get_next_id(self) -> int:
@@ -118,6 +124,9 @@ class BrowserManager:
             response_str = await self.websocket.recv()
             response = json.loads(response_str)
 
+            if "method" in response:
+                self._record_cdp_event(response)
+
             if response.get("id") == msg_id:
                 if "error" in response:
                     raise RuntimeError(
@@ -125,6 +134,78 @@ class BrowserManager:
                     )
 
                 return response.get("result", {})
+
+    def _record_cdp_event(self, event: Dict[str, Any]) -> None:
+        method = event.get("method")
+        params = event.get("params", {})
+
+        if method == "Network.requestWillBeSent":
+            request_id = params.get("requestId")
+            request = params.get("request", {})
+            if request_id:
+                self._inflight_requests[request_id] = request.get("url", "")
+        elif method == "Network.loadingFinished":
+            self._inflight_requests.pop(params.get("requestId"), None)
+        elif method == "Page.frameNavigated":
+            frame = params.get("frame", {})
+            if not frame.get("parentId"):
+                frame_url = frame.get("url", "")
+                if frame_url != self._current_frame_url:
+                    self._dom_content_loaded = False
+                    self._current_frame_url = frame_url
+        elif method == "Page.navigatedWithinDocument":
+            self._dom_content_loaded = True
+        elif method == "Page.lifecycleEvent" and params.get("name") == "DOMContentLoaded":
+            self._dom_content_loaded = True
+
+        entry = None
+        if method == "Runtime.consoleAPICalled" and params.get("type") == "error":
+            details = params.get("args", [])
+            message = " ".join(
+                str(item.get("value", item.get("description", "")))
+                for item in details
+                if isinstance(item, dict)
+            ).strip()
+            entry = {"type": "console", "message": message or "console.error"}
+        elif method == "Runtime.exceptionThrown":
+            details = params.get("exceptionDetails", {})
+            exception = details.get("exception", {})
+            entry = {
+                "type": "pageerror",
+                "message": exception.get("description")
+                or details.get("text")
+                or "Uncaught page exception",
+            }
+        elif method == "Network.responseReceived":
+            response = params.get("response", {})
+            status = response.get("status", 0)
+            if isinstance(status, (int, float)) and status >= 400:
+                entry = {
+                    "type": "network",
+                    "status": int(status),
+                    "url": response.get("url", ""),
+                    "message": f"HTTP {int(status)} response",
+                }
+        elif method == "Network.loadingFailed":
+            error_text = params.get("errorText", "Network request failed")
+            if error_text != "net::ERR_ABORTED":
+                entry = {
+                    "type": "network",
+                    "url": self._inflight_requests.get(params.get("requestId"), ""),
+                    "message": error_text,
+                }
+            self._inflight_requests.pop(params.get("requestId"), None)
+
+        if entry:
+            self._cdp_events.append(entry)
+            if len(self._cdp_events) > 500:
+                del self._cdp_events[:-500]
+
+    def get_error_events(self, start: int = 0) -> list[Dict[str, Any]]:
+        return [dict(event) for event in self._cdp_events[start:]]
+
+    def error_event_count(self) -> int:
+        return len(self._cdp_events)
 
     async def stop(self):
         if self.websocket:
@@ -140,11 +221,81 @@ class BrowserManager:
 
     async def navigate(self, url: str):
         await self.send_command("Page.enable")
-        await self.send_command(
+        self._dom_content_loaded = False
+        result = await self.send_command(
             "Page.navigate",
             {"url": url}
         )
-        await asyncio.sleep(2)
+        if result.get("errorText"):
+            raise RuntimeError(f"Navigation failed: {result['errorText']}")
+        await self.wait_for_page_ready()
+
+    async def wait_for_page_ready(self) -> None:
+        ready_deadline = time.monotonic() + 15
+        while time.monotonic() < ready_deadline:
+            ready_state = await self.evaluate_script("document.readyState")
+            if (
+                self._dom_content_loaded
+                or ready_state == "complete"
+                or (
+                    not self._lifecycle_events_enabled
+                    and ready_state == "interactive"
+                )
+            ):
+                break
+            await asyncio.sleep(0.1)
+        else:
+            raise TimeoutError("Page did not reach DOMContentLoaded readiness.")
+
+        network_idle_deadline = time.monotonic() + 4
+        idle_since = None
+        while time.monotonic() < network_idle_deadline:
+            if not self._inflight_requests:
+                idle_since = idle_since or time.monotonic()
+                if time.monotonic() - idle_since >= 0.5:
+                    break
+            else:
+                idle_since = None
+            await asyncio.sleep(0.1)
+
+        await self.evaluate_script("""
+            Promise.race([
+                (async () => {
+                    const selectors = [
+                        '[aria-busy="true"]',
+                        '.spinner',
+                        '.skeleton',
+                        '[data-loading="true"]'
+                    ];
+                    const isLoading = () => selectors.some(selector =>
+                        Array.from(document.querySelectorAll(selector)).some(el => {
+                            const style = getComputedStyle(el);
+                            const rect = el.getBoundingClientRect();
+                            return style.display !== "none"
+                                && style.visibility !== "hidden"
+                                && Number(style.opacity) > 0
+                                && rect.width > 0
+                                && rect.height > 0;
+                        })
+                    );
+                    while (isLoading()) {
+                        await new Promise(resolve => setTimeout(resolve, 100));
+                    }
+                })(),
+                new Promise(resolve => setTimeout(resolve, 4000))
+            ]).then(() => true);
+        """)
+        await self.evaluate_script("""
+            Promise.race([
+                Promise.race([
+                    document.fonts ? document.fonts.ready.catch(() => true) : Promise.resolve(),
+                    new Promise(resolve => setTimeout(resolve, 3000))
+                ]).then(() => new Promise(resolve =>
+                    requestAnimationFrame(() => requestAnimationFrame(resolve))
+                )).then(() => new Promise(resolve => setTimeout(resolve, 150))),
+                new Promise(resolve => setTimeout(resolve, 4000))
+            ]);
+        """)
 
     async def evaluate_script(self, expression: str) -> Any:
         result = await self.send_command(
@@ -180,17 +331,19 @@ class BrowserManager:
 
         data = result.get("data")
 
-        if data:
-            binary_data = base64.b64decode(data)
+        if not data:
+            raise RuntimeError("Browser did not return screenshot image data.")
 
-            directory = os.path.dirname(
-                os.path.abspath(filepath)
-            )
+        binary_data = base64.b64decode(data)
 
-            os.makedirs(directory, exist_ok=True)
+        directory = os.path.dirname(
+            os.path.abspath(filepath)
+        )
 
-            with open(filepath, "wb") as f:
-                f.write(binary_data)
+        os.makedirs(directory, exist_ok=True)
+
+        with open(filepath, "wb") as f:
+            f.write(binary_data)
 
     async def inspect_dom(self) -> Dict[str, Any]:
 
@@ -333,10 +486,15 @@ class BrowserManager:
                 return {
                     selector: getSelector(el),
                     tag: el.tagName.toLowerCase(),
+                    role: el.getAttribute("role") || "",
                     type,
                     text,
                     href: el.href || null,
                     disabled: Boolean(el.disabled),
+                    form_submit: Boolean(
+                        (el.tagName === "BUTTON" && el.type === "submit") ||
+                        (el.tagName === "INPUT" && ["submit", "image"].includes(type))
+                    ),
                     fillable
                 };
             });
@@ -369,6 +527,9 @@ class BrowserManager:
                 page_text: (document.body.innerText || "")
                     .replace(/\\s+/g, " ")
                     .slice(0, 5000),
+                visible_dialog_count: Array.from(
+                    document.querySelectorAll("dialog, [role='dialog'], [aria-modal='true']")
+                ).filter(isVisible).length,
 
                 controls
             };
@@ -556,18 +717,18 @@ class BrowserManager:
         await self.send_command("Network.enable")
         await self.send_command("Log.enable")
         await self.send_command("Runtime.enable")
+        await self.send_command("Page.enable")
+        await self.send_command(
+            "Page.setLifecycleEventsEnabled",
+            {"enabled": True}
+        )
+        self._lifecycle_events_enabled = True
 
     async def get_console_errors(self) -> list:
-
-        script = """
-        (() => {
-            return window.__console_errors || [];
-        })();
-        """
-
-        errors = await self.evaluate_script(script)
-
-        return errors or []
+        return [
+            event for event in self._cdp_events
+            if event.get("type") in {"console", "pageerror"}
+        ]
 
     async def check_broken_links(self) -> list:
 
